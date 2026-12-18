@@ -1,0 +1,69 @@
+{
+  "network": "BNB Smart Chain Testnet",
+  "chainId": 97,
+  "rpcUrl": "https://bsc-testnet-rpc.publicnode.com",
+  "explorerBase": "https://testnet.bscscan.com",
+  "deployedAt": "2026-12-18T11:06:07.859Z",
+  "contracts": {
+    "ConfidentialAgentMandate": "0xe736eb2ee1d2783ee6f849c8e5fbc5a5562a745f",
+    "ownerAddress": "0x9f17F1E2f7b920d54244e81947A123B80a4C23c3",
+    "agentAddress": "0xc3a92F99119986e27897AC6a31E89837bE60eFd6",
+    "relayerAddress": "0xAb53B1C5adBB34B1db3b3EbEF9529559051c2309",
+    "deployTx": "0x748297d8efe01a631af416d3ac622b18eaf2ed628bee76948515741ccede2689",
+    "createMandateTx": "0x43689960c6ba2c88b26c28ef53134b8a99cdf3eddbe3aab5612900d99b35763a",
+    "bytecodeBytes": 5111
+  },
+  "nearIntentsProof": {
+    "oneClickBaseUrl": "https://1click.chaindefuser.com",
+    "liveIntentsSaltHex": "252812b3",
+    "erc191AuthHttp201Verified": true,
+    "privateShardBalancesHttp200Verified": true,
+    "activeBscTokensCount": 9,
+    "liveQuotePair": "BSC USDT -> BSC BNB (100 USDT)",
+    "liveQuoteModeUsed": "public (dry)",
+    "liveQuoteAmountOutBnb": "0.229599589320230227",
+    "liveQuoteAmountOutUsd": "99.503870019601",
+    "liveQuoteCorrelationId": "34e7244b-88f1-4797-a490-d6dbb6c1d5bf",
+    "liveQuoteEd25519SignatureValid": true,
+    "tamperedQuoteSignatureRejected": true,
+    "confidentialQuoteRequiresPartnerKeyHttp": 401
+  },
+  "onChainPolicyProof": {
+    "mandateId": 1,
+    "perTradeCapUsd": "500.00",
+    "dailyCapUsd": "2,000.00",
+    "remainingDailyBudgetUsd": "1650.10",
+    "maxSlippageBps": 100,
+    "minConfidentiality": "Basic (blocks Public leaks)",
+    "publicDowngradeBlocked": true,
+    "publicDowngradeSelector": "0xe61bcfef",
+    "overCapBlocked": true,
+    "overCapSelector": "0x2ee644d8"
+  },
+  "receipts": [
+    {
+      "receiptId": 1,
+      "label": "Agent Rebalance #1 (BSC USDT → BNB · Advanced Private Shard)",
+      "blindedIntentHash": "0x1ecbe796eb6d24a61b8896ab51be8e4c29a6b81fb2b8b4db3fc3f4c054f8bb8e",
+      "notionalUsd": "99.90",
+      "slippageBps": 75,
+      "tier": "Advanced (Private Shard)",
+      "status": "Settled On-Chain",
+      "commitTx": "0x235c56a7dbb57af58de237c1fab4c71a2a3525c2418a00365ff18960e380a622",
+      "commitGasUsed": "235798",
+      "settleTx": "0x88d0cdb3e85f39a2a1e06a5068429caa90a5eb96d11966d97870b423a7c9d712"
+    },
+    {
+      "receiptId": 2,
+      "label": "Agent Hedge #2 (BSC USDC → ASTER · Basic Confidential)",
+      "blindedIntentHash": "0x85bb27a92efdabd5206335f5cc3576d5a01653ab4f2790dacd7240cf855921f6",
+      "notionalUsd": "250.00",
+      "slippageBps": 50,
+      "tier": "Basic (Confidential)",
+      "status": "Committed (Pending Settlement)",
+      "commitTx": "0x4d48956d8944a1399cf022c3b7f7a30b4c520c3d72abe72a457429815e9cc7c2",
+      "settleTx": null
+    }
+  ],
+  "deployerRemainingTbnb": "0.40500268783"
+}

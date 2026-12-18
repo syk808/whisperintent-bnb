@@ -1,0 +1,36 @@
+{
+  "name": "whisperintent-bnb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "WhisperIntent BNB — Policy-bounded Confidential AI Agent Treasury & NEAR Confidential Intents Router on BNB Smart Chain.",
+  "scripts": {
+    "compile": "tsx scripts/compile.ts",
+    "test": "tsx --test test/whisperintent.test.ts",
+    "deploy:bsc-testnet": "tsx scripts/deployAndProve.ts",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@defuse-protocol/one-click-sdk-typescript": "0.1.26",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "viem": "^2.27.0"
+  },
+  "devDependencies": {
+    "@ethereumjs/common": "^10.2.0",
+    "@ethereumjs/util": "^10.2.0",
+    "@ethereumjs/vm": "^10.2.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "solc": "0.8.28",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
