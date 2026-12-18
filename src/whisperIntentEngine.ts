@@ -5,7 +5,6 @@ import {
   hexToBytes,
   keccak256,
   parseAbiParameters,
-  toBytes,
   type Address,
   type Hex,
 } from 'viem';
@@ -71,8 +70,20 @@ export function randomBytes32(): Hex {
   return bytesToHex(buf);
 }
 
-export function hashNearAssetId(assetId: string): Hex {
-  return keccak256(toBytes(assetId));
+const SALTED_ASSET_PARAMS = parseAbiParameters('string, bytes32, string');
+const BLINDED_INTENT_PARAMS = parseAbiParameters('string, uint256, address, string, string, string, bytes32');
+const BLINDED_SETTLE_PARAMS = parseAbiParameters('string, uint256, address, uint256, string, bytes32');
+const COMMIT_DIGEST_PARAMS = parseAbiParameters(
+  'string, uint256, address, uint256, bytes32, bytes32, bytes32, uint256, uint16, uint8, bool, uint256, uint64',
+);
+
+/**
+ * Per-mandate salted NEAR asset allowlist hash preventing rainbow-table inversion over the
+ * small set of canonical BSC assets. The 32-byte `mandateAssetSalt` stays off-chain with
+ * the owner and authorized agent / co-signer.
+ */
+export function hashSaltedNearAssetId(assetId: string, mandateAssetSalt: Hex): Hex {
+  return keccak256(encodeAbiParameters(SALTED_ASSET_PARAMS, ['WhisperIntent:Asset:v1', mandateAssetSalt, assetId]));
 }
 
 /**
@@ -251,6 +262,7 @@ export interface DryQuoteInput {
   usePrivateShardBalance?: boolean;
   partnerApiKey?: string;
   baseUrl?: string;
+  fetchImpl?: typeof fetch;
 }
 
 export async function requestVerifiedDryQuote(input: DryQuoteInput): Promise<{
@@ -284,21 +296,44 @@ export async function requestVerifiedDryQuote(input: DryQuoteInput): Promise<{
     confidentiality: input.confidentiality,
   };
 
-  const res = await fetch(`${input.baseUrl ?? ONE_CLICK_BASE_URL}/v0/quote`, {
+  const fetchFn = input.fetchImpl ?? fetch;
+  const res = await fetchFn(`${input.baseUrl ?? ONE_CLICK_BASE_URL}/v0/quote`, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
   });
-  const raw = await res.json();
+
+  const rawText = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+
   if (!res.ok) {
+    const errMsg =
+      typeof parsed?.message === 'string'
+        ? parsed.message
+        : rawText.trim().slice(0, 140) || `HTTP ${res.status}`;
     return {
       status: res.status,
       ok: false,
       signatureValid: false,
-      errorMessage: typeof raw?.message === 'string' ? raw.message : `HTTP ${res.status}`,
+      errorMessage: errMsg,
     };
   }
-  const quoteResponse = raw as QuoteResponse;
+
+  if (!parsed || typeof parsed !== 'object') {
+    return {
+      status: res.status,
+      ok: false,
+      signatureValid: false,
+      errorMessage: '1Click API returned non-JSON success body',
+    };
+  }
+
+  const quoteResponse = parsed as unknown as QuoteResponse;
   const signatureValid = verifyOneClickQuoteSignature(quoteResponse);
   return { status: res.status, ok: true, quoteResponse, signatureValid };
 }
@@ -313,11 +348,6 @@ export function verifyOneClickQuoteSignature(quoteResponse: QuoteResponse): bool
     return false;
   }
 }
-
-const BLINDED_INTENT_PARAMS = parseAbiParameters('string, uint256, address, string, string, string, bytes32');
-const COMMIT_DIGEST_PARAMS = parseAbiParameters(
-  'string, uint256, address, uint256, bytes32, bytes32, bytes32, uint256, uint16, uint8, bool, uint256, uint64',
-);
 
 export function computeBlindedIntentHash(params: {
   chainId: bigint;
@@ -340,13 +370,36 @@ export function computeBlindedIntentHash(params: {
   );
 }
 
+/**
+ * Salted blinded settlement hash — uses a fresh 32-byte random salt so publishing or knowing
+ * any NEAR correlationId cannot correlate to the on-chain settlement hash.
+ */
+export function computeBlindedSettlementHash(params: {
+  chainId: bigint;
+  guard: Address;
+  receiptId: bigint;
+  correlationId: string;
+  salt: Hex;
+}): Hex {
+  return keccak256(
+    encodeAbiParameters(BLINDED_SETTLE_PARAMS, [
+      'WhisperIntent:Settle:v1',
+      params.chainId,
+      params.guard,
+      params.receiptId,
+      params.correlationId,
+      params.salt,
+    ]),
+  );
+}
+
 export function computeCommitDigest(params: {
   chainId: bigint;
   guard: Address;
   mandateId: bigint;
   blindedIntentHash: Hex;
-  originAssetHash: Hex;
-  destinationAssetHash: Hex;
+  saltedOriginAssetHash: Hex;
+  saltedDestinationAssetHash: Hex;
   notionalUsdE6: bigint;
   slippageBps: number;
   tier: ConfidentialityTierNum;
@@ -356,13 +409,13 @@ export function computeCommitDigest(params: {
 }): Hex {
   return keccak256(
     encodeAbiParameters(COMMIT_DIGEST_PARAMS, [
-      'WhisperIntent:Commit:v1',
+      'WhisperIntent:Commit:v2',
       params.chainId,
       params.guard,
       params.mandateId,
       params.blindedIntentHash,
-      params.originAssetHash,
-      params.destinationAssetHash,
+      params.saltedOriginAssetHash,
+      params.saltedDestinationAssetHash,
       params.notionalUsdE6,
       params.slippageBps,
       params.tier,

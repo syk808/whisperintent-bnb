@@ -11,9 +11,11 @@ import {
 } from '@ethereumjs/util';
 import { createVM } from '@ethereumjs/vm';
 import {
+  bytesToHex,
   decodeFunctionResult,
   encodeDeployData,
   encodeFunctionData,
+  hexToBytes,
   keccak256,
   parseEther,
   toBytes,
@@ -25,17 +27,20 @@ import {
   BSC_CANONICAL_ASSETS,
   buildVersionedNonce,
   computeBlindedIntentHash,
+  computeBlindedSettlementHash,
   computeCommitDigest,
   decodeBase64,
   formatErc191SignatureForNear,
-  hashNearAssetId,
+  hashSaltedNearAssetId,
   randomBytes32,
+  requestVerifiedDryQuote,
   VERSIONED_NONCE_MAGIC,
   verifyOneClickQuoteSignature,
 } from '../src/whisperIntentEngine.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const CHAIN_ID = 1n;
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
 const OWNER_KEY = generatePrivateKey();
 const AGENT_KEY = generatePrivateKey();
@@ -49,10 +54,10 @@ function loadArtifact(name: string) {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'artifacts', `${name}.json`), 'utf8'));
 }
 
-async function setupEvm() {
+async function setupEvm(startTimestamp = 1_800_000_000n) {
   const common = new Common({ chain: Mainnet, hardfork: Hardfork.Paris });
   const vm = await createVM({ common: common as any });
-  let now = 1_800_000_000n;
+  let now = startTimestamp;
 
   for (const addr of [OWNER.address, AGENT.address, ROGUE.address, RELAYER]) {
     await vm.stateManager.putAccount(
@@ -118,6 +123,17 @@ async function setupEvm() {
   return { deploy, call, now: () => now, advance: (sec: bigint) => (now += sec) };
 }
 
+function makeHighSSignature(lowSigHex: Hex): Hex {
+  const bytes = new Uint8Array(hexToBytes(lowSigHex));
+  const sHex = bytesToHex(bytes.slice(32, 64));
+  const s = BigInt(sHex);
+  const highS = SECP256K1_N - s;
+  const highSHex = `0x${highS.toString(16).padStart(64, '0')}` as Hex;
+  bytes.set(hexToBytes(highSHex), 32);
+  bytes[64] = bytes[64] === 27 ? 28 : 27;
+  return bytesToHex(bytes);
+}
+
 test('1. VersionedNonce binary layout matches NEAR intents-sdk byte-for-byte', () => {
   const nowMs = 1_766_055_000_000;
   const deadlineMs = nowMs + 180_000;
@@ -176,21 +192,67 @@ test('3. Official @defuse-protocol/one-click-sdk-typescript verifyQuoteSignature
   assert.equal(verifyOneClickQuoteSignature(fakeQuote), false);
 });
 
-test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allowlist, replay & relayer EIP-191 sig', async () => {
+test('4. requestVerifiedDryQuote gracefully handles non-JSON HTTP 502 HTML and plain-text 429', async () => {
+  const html502 = await requestVerifiedDryQuote({
+    originAsset: BSC_CANONICAL_ASSETS.USDT,
+    destinationAsset: BSC_CANONICAL_ASSETS.BNB,
+    amount: '100',
+    slippageToleranceBps: 50,
+    refundTo: OWNER.address,
+    recipient: OWNER.address,
+    confidentiality: 'public',
+    fetchImpl: (async () => new Response('<html>502 Bad Gateway</html>', { status: 502 })) as any,
+  });
+  assert.equal(html502.ok, false);
+  assert.equal(html502.status, 502);
+  assert.equal(html502.signatureValid, false);
+  assert.match(html502.errorMessage ?? '', /502 Bad Gateway/);
+
+  const text429 = await requestVerifiedDryQuote({
+    originAsset: BSC_CANONICAL_ASSETS.USDT,
+    destinationAsset: BSC_CANONICAL_ASSETS.BNB,
+    amount: '100',
+    slippageToleranceBps: 50,
+    refundTo: OWNER.address,
+    recipient: OWNER.address,
+    confidentiality: 'public',
+    fetchImpl: (async () => new Response('Rate limit exceeded', { status: 429 })) as any,
+  });
+  assert.equal(text429.ok, false);
+  assert.equal(text429.status, 429);
+  assert.match(text429.errorMessage ?? '', /Rate limit exceeded/);
+});
+
+test('5. EVM: Salted allowlist, confidentiality tier, caps, replay, relayer EIP-191 sig & high-s rejection', async () => {
   const evm = await setupEvm();
   const art = loadArtifact('ConfidentialAgentMandate');
   const guard = await evm.deploy(art, OWNER.address);
 
-  const usdtH = hashNearAssetId(BSC_CANONICAL_ASSETS.USDT);
-  const bnbH = hashNearAssetId(BSC_CANONICAL_ASSETS.BNB);
-  const rogueH = hashNearAssetId('nep141:rogue-unlisted.near');
+  const assetSalt = randomBytes32();
+  const usdtH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDT, assetSalt);
+  const bnbH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.BNB, assetSalt);
+  const asterH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.ASTER, assetSalt);
+  const rogueH = hashSaltedNearAssetId('nep141:rogue-unlisted.near', assetSalt);
 
-  // Create mandate: $500/trade, $800/day, max 100 bps slippage, min tier = Basic (1), privateShard optional
+  // Salted hashes differ from unsalted hashes of the same token
+  assert.notEqual(usdtH, keccak256(toBytes(BSC_CANONICAL_ASSETS.USDT)));
+
+  // Owner self-delegation rejected
+  const selfDel = await evm.call(
+    guard,
+    art,
+    'createMandate',
+    [OWNER.address, 500_000_000n, 800_000_000n, 100, 1, false, evm.now() + 86_400n, [usdtH, bnbH]],
+    { from: OWNER.address, allowRevert: true },
+  );
+  assert.equal(selfDel.reverted, true);
+  assert.equal(selfDel.returnData.slice(0, 10), keccak256(toBytes('InvalidConfig()')).slice(0, 10));
+
   const createRes = await evm.call(
     guard,
     art,
     'createMandate',
-    [AGENT.address, 500_000_000n, 800_000_000n, 100, 1, false, evm.now() + 86_400n, [usdtH, bnbH]],
+    [AGENT.address, 500_000_000n, 800_000_000n, 100, 1, false, evm.now() + 7n * 86_400n, [usdtH, bnbH]],
     { from: OWNER.address },
   );
   const mandateId = createRes.value as bigint;
@@ -206,7 +268,7 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
   });
   const quoteExp = evm.now() + 3600n;
 
-  // Negative Control A: Public tier (0) MUST revert ConfidentialityPolicyViolation
+  // Public downgrade rejected
   const pubDowngrade = await evm.call(
     guard,
     art,
@@ -215,12 +277,9 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: AGENT.address, allowRevert: true },
   );
   assert.equal(pubDowngrade.reverted, true);
-  assert.equal(
-    pubDowngrade.returnData.slice(0, 10),
-    keccak256(toBytes('ConfidentialityPolicyViolation()')).slice(0, 10),
-  );
+  assert.equal(pubDowngrade.returnData.slice(0, 10), keccak256(toBytes('ConfidentialityPolicyViolation()')).slice(0, 10));
 
-  // Negative Control B: Unlisted asset MUST revert AssetNotAllowlisted
+  // Unlisted asset rejected; owner adds asterH via setAssetAllowlist then removes it
   const badAsset = await evm.call(
     guard,
     art,
@@ -229,12 +288,14 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: AGENT.address, allowRevert: true },
   );
   assert.equal(badAsset.reverted, true);
-  assert.equal(
-    badAsset.returnData.slice(0, 10),
-    keccak256(toBytes('AssetNotAllowlisted()')).slice(0, 10),
-  );
+  assert.equal(badAsset.returnData.slice(0, 10), keccak256(toBytes('AssetNotAllowlisted()')).slice(0, 10));
 
-  // Negative Control C: Slippage > 100 bps MUST revert SlippageCapExceeded
+  await evm.call(guard, art, 'setAssetAllowlist', [mandateId, asterH, true], { from: OWNER.address });
+  assert.equal((await evm.call(guard, art, 'allowedAssetHashes', [mandateId, asterH])).value, true);
+  await evm.call(guard, art, 'setAssetAllowlist', [mandateId, asterH, false], { from: OWNER.address });
+  assert.equal((await evm.call(guard, art, 'allowedAssetHashes', [mandateId, asterH])).value, false);
+
+  // Slippage > 100 bps rejected
   const badSlip = await evm.call(
     guard,
     art,
@@ -243,19 +304,16 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: AGENT.address, allowRevert: true },
   );
   assert.equal(badSlip.reverted, true);
-  assert.equal(
-    badSlip.returnData.slice(0, 10),
-    keccak256(toBytes('SlippageCapExceeded()')).slice(0, 10),
-  );
+  assert.equal(badSlip.returnData.slice(0, 10), keccak256(toBytes('SlippageCapExceeded()')).slice(0, 10));
 
-  // Valid Relayer-submitted commit via Agent's EIP-191 signature (tier = Advanced = 2, $450)
+  // Valid Relayer commit via Agent EIP-191 signature
   const digest = computeCommitDigest({
     chainId: CHAIN_ID,
     guard,
     mandateId,
     blindedIntentHash: blinded1,
-    originAssetHash: usdtH,
-    destinationAssetHash: bnbH,
+    saltedOriginAssetHash: usdtH,
+    saltedDestinationAssetHash: bnbH,
     notionalUsdE6: 450_000_000n,
     slippageBps: 75,
     tier: 2,
@@ -264,9 +322,21 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     quoteExpiresAt: quoteExp,
   });
   const agentSig = await AGENT.signMessage({ message: { raw: digest } });
+  const highSSig = makeHighSSignature(agentSig);
   const rogueSig = await ROGUE.signMessage({ message: { raw: digest } });
 
-  // Negative Control D: Rogue signature rejected by UnauthorizedAgent
+  // High-s malleable signature rejected with InvalidSignature
+  const highSTry = await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [mandateId, blinded1, usdtH, bnbH, 450_000_000n, 75, 2, true, 1n, quoteExp, highSSig],
+    { from: RELAYER, allowRevert: true },
+  );
+  assert.equal(highSTry.reverted, true);
+  assert.equal(highSTry.returnData.slice(0, 10), keccak256(toBytes('InvalidSignature()')).slice(0, 10));
+
+  // Rogue signature rejected with UnauthorizedAgent
   const rogueTry = await evm.call(
     guard,
     art,
@@ -275,12 +345,9 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: RELAYER, allowRevert: true },
   );
   assert.equal(rogueTry.reverted, true);
-  assert.equal(
-    rogueTry.returnData.slice(0, 10),
-    keccak256(toBytes('UnauthorizedAgent()')).slice(0, 10),
-  );
+  assert.equal(rogueTry.returnData.slice(0, 10), keccak256(toBytes('UnauthorizedAgent()')).slice(0, 10));
 
-  // Valid Relayer execution succeeds & updates remaining daily budget ($800 - $450 = $350)
+  // Valid Relayer commit succeeds ($800 - $450 = $350 remaining)
   const okCommit = await evm.call(
     guard,
     art,
@@ -289,12 +356,9 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: RELAYER },
   );
   assert.equal(okCommit.value, 1n);
-  assert.equal(
-    (await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [mandateId])).value,
-    350_000_000n,
-  );
+  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [mandateId])).value, 350_000_000n);
 
-  // Negative Control E: Replay with same nonce reverts NonceAlreadyUsed
+  // Replay nonce rejected
   const replay = await evm.call(
     guard,
     art,
@@ -303,47 +367,151 @@ test('4. EVM: ConfidentialAgentMandate enforces confidentiality tier, caps, allo
     { from: AGENT.address, allowRevert: true },
   );
   assert.equal(replay.reverted, true);
-  assert.equal(
-    replay.returnData.slice(0, 10),
-    keccak256(toBytes('NonceAlreadyUsed()')).slice(0, 10),
-  );
-
-  // Negative Control F: Second trade ($400) exceeds remaining $350 daily cap -> DailyCapExceeded
-  const overDaily = await evm.call(
-    guard,
-    art,
-    'commitConfidentialIntent',
-    [mandateId, blinded1, usdtH, bnbH, 400_000_000n, 75, 2, true, 2n, quoteExp, '0x'],
-    { from: AGENT.address, allowRevert: true },
-  );
-  assert.equal(overDaily.reverted, true);
-  assert.equal(
-    overDaily.returnData.slice(0, 10),
-    keccak256(toBytes('DailyCapExceeded()')).slice(0, 10),
-  );
-
-  // Settle receipt #1
-  await evm.call(guard, art, 'confirmIntentSettlement', [1n, randomBytes32()], { from: AGENT.address });
-  const dupSettle = await evm.call(guard, art, 'confirmIntentSettlement', [1n, randomBytes32()], {
-    from: OWNER.address,
-    allowRevert: true,
-  });
-  assert.equal(dupSettle.reverted, true);
+  assert.equal(replay.returnData.slice(0, 10), keccak256(toBytes('NonceAlreadyUsed()')).slice(0, 10));
 });
 
-test('5. EVM: Owner revokeMandate kill-switch immediately blocks agent & private-shard policy rejects non-shard', async () => {
-  const evm = await setupEvm();
+test('6. EVM: True rolling 24h cap prevents UTC-midnight 2x burst and unlocks after 24 hours', async () => {
+  // Start at 23:59:50 UTC (10 seconds before UTC midnight!)
+  const startUtc = 20_800n * 86_400n + 86_390n;
+  const evm = await setupEvm(startUtc);
   const art = loadArtifact('ConfidentialAgentMandate');
   const guard = await evm.deploy(art, OWNER.address);
-  const usdtH = hashNearAssetId(BSC_CANONICAL_ASSETS.USDT);
-  const bnbH = hashNearAssetId(BSC_CANONICAL_ASSETS.BNB);
+  const salt = randomBytes32();
+  const usdtH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDT, salt);
+  const bnbH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.BNB, salt);
 
-  // Strict mandate requiring Private Shard Balance (`requirePrivateShardBalance = true`)
   await evm.call(
     guard,
     art,
     'createMandate',
-    [AGENT.address, 500_000_000n, 1_000_000_000n, 100, 2, true, evm.now() + 86_400n, [usdtH, bnbH]],
+    [AGENT.address, 500_000_000n, 500_000_000n, 100, 1, false, evm.now() + 7n * 86_400n, [usdtH, bnbH]],
+    { from: OWNER.address },
+  );
+
+  // Spend 100% ($500) at 23:59:50 UTC
+  await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [1n, randomBytes32(), usdtH, bnbH, 500_000_000n, 50, 1, false, 1n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address },
+  );
+  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [1n])).value, 0n);
+
+  // Advance 20 seconds across UTC midnight (00:00:10 UTC next day) -> MUST STILL BE BLOCKED!
+  evm.advance(20n);
+  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [1n])).value, 0n);
+  const midnightBurst = await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [1n, randomBytes32(), usdtH, bnbH, 100_000_000n, 50, 1, false, 2n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address, allowRevert: true },
+  );
+  assert.equal(midnightBurst.reverted, true);
+  assert.equal(midnightBurst.returnData.slice(0, 10), keccak256(toBytes('DailyCapExceeded()')).slice(0, 10));
+
+  // Advance full 24 hours past the original hour bucket -> budget unlocks!
+  evm.advance(24n * 3600n);
+  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [1n])).value, 500_000_000n);
+  const after24h = await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [1n, randomBytes32(), usdtH, bnbH, 200_000_000n, 50, 1, false, 3n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address },
+  );
+  assert.equal(after24h.value, 2n);
+});
+
+test('7. EVM: revokeMandate kill-switch blocks revoked agent on BOTH new commits AND confirmIntentSettlement while owner can finalize', async () => {
+  const evm = await setupEvm();
+  const art = loadArtifact('ConfidentialAgentMandate');
+  const guard = await evm.deploy(art, OWNER.address);
+  const salt = randomBytes32();
+  const usdtH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDT, salt);
+  const bnbH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.BNB, salt);
+
+  await evm.call(
+    guard,
+    art,
+    'createMandate',
+    [AGENT.address, 500_000_000n, 1_000_000_000n, 100, 1, false, evm.now() + 86_400n, [usdtH, bnbH]],
+    { from: OWNER.address },
+  );
+
+  // Agent commits Receipt #1 (unsettled)
+  await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [1n, randomBytes32(), usdtH, bnbH, 200_000_000n, 50, 1, false, 1n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address },
+  );
+
+  // Owner triggers kill-switch
+  await evm.call(guard, art, 'revokeMandate', [1n], { from: OWNER.address });
+  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [1n])).value, 0n);
+
+  // Revoked agent CANNOT commit new intent
+  const postKillCommit = await evm.call(
+    guard,
+    art,
+    'commitConfidentialIntent',
+    [1n, randomBytes32(), usdtH, bnbH, 100_000_000n, 50, 1, false, 2n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address, allowRevert: true },
+  );
+  assert.equal(postKillCommit.reverted, true);
+  assert.equal(postKillCommit.returnData.slice(0, 10), keccak256(toBytes('MandateAlreadyRevoked()')).slice(0, 10));
+
+  // Revoked agent CANNOT settle Receipt #1 with fabricated settlement hash!
+  const fakeSettle = computeBlindedSettlementHash({
+    chainId: CHAIN_ID,
+    guard,
+    receiptId: 1n,
+    correlationId: 'fake',
+    salt: randomBytes32(),
+  });
+  const revokedSettle = await evm.call(
+    guard,
+    art,
+    'confirmIntentSettlement',
+    [1n, fakeSettle],
+    { from: AGENT.address, allowRevert: true },
+  );
+  assert.equal(revokedSettle.reverted, true);
+  assert.equal(revokedSettle.returnData.slice(0, 10), keccak256(toBytes('MandateAlreadyRevoked()')).slice(0, 10));
+
+  // Owner CAN still finalize legitimate in-flight Receipt #1, and duplicate settle reverts
+  const realSettle = computeBlindedSettlementHash({
+    chainId: CHAIN_ID,
+    guard,
+    receiptId: 1n,
+    correlationId: 'real-corr',
+    salt: randomBytes32(),
+  });
+  await evm.call(guard, art, 'confirmIntentSettlement', [1n, realSettle], { from: OWNER.address });
+  const dupSettle = await evm.call(guard, art, 'confirmIntentSettlement', [1n, realSettle], {
+    from: OWNER.address,
+    allowRevert: true,
+  });
+  assert.equal(dupSettle.reverted, true);
+  assert.equal(dupSettle.returnData.slice(0, 10), keccak256(toBytes('AlreadySettled()')).slice(0, 10));
+});
+
+test('8. EVM: Strict requirePrivateShardBalance rejects non-shard commits & expired mandate blocks agent settlement', async () => {
+  const evm = await setupEvm();
+  const art = loadArtifact('ConfidentialAgentMandate');
+  const guard = await evm.deploy(art, OWNER.address);
+  const salt = randomBytes32();
+  const usdtH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDT, salt);
+  const bnbH = hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.BNB, salt);
+
+  await evm.call(
+    guard,
+    art,
+    'createMandate',
+    [AGENT.address, 500_000_000n, 1_000_000_000n, 100, 2, true, evm.now() + 7200n, [usdtH, bnbH]],
     { from: OWNER.address },
   );
 
@@ -355,25 +523,25 @@ test('5. EVM: Owner revokeMandate kill-switch immediately blocks agent & private
     { from: AGENT.address, allowRevert: true },
   );
   assert.equal(nonShard.reverted, true);
-  assert.equal(
-    nonShard.returnData.slice(0, 10),
-    keccak256(toBytes('PrivateShardRequired()')).slice(0, 10),
-  );
+  assert.equal(nonShard.returnData.slice(0, 10), keccak256(toBytes('PrivateShardRequired()')).slice(0, 10));
 
-  // Owner hits kill-switch
-  await evm.call(guard, art, 'revokeMandate', [1n], { from: OWNER.address });
-  assert.equal((await evm.call(guard, art, 'remainingDailyBudgetUsdE6', [1n])).value, 0n);
-
-  const postKill = await evm.call(
+  // Commit valid shard intent, then let mandate expire
+  await evm.call(
     guard,
     art,
     'commitConfidentialIntent',
-    [1n, randomBytes32(), usdtH, bnbH, 100_000_000n, 50, 2, true, 2n, evm.now() + 3600n, '0x'],
+    [1n, randomBytes32(), usdtH, bnbH, 100_000_000n, 50, 2, true, 1n, evm.now() + 3600n, '0x'],
+    { from: AGENT.address },
+  );
+  evm.advance(8000n);
+
+  const expiredAgentSettle = await evm.call(
+    guard,
+    art,
+    'confirmIntentSettlement',
+    [1n, randomBytes32()],
     { from: AGENT.address, allowRevert: true },
   );
-  assert.equal(postKill.reverted, true);
-  assert.equal(
-    postKill.returnData.slice(0, 10),
-    keccak256(toBytes('MandateAlreadyRevoked()')).slice(0, 10),
-  );
+  assert.equal(expiredAgentSettle.reverted, true);
+  assert.equal(expiredAgentSettle.returnData.slice(0, 10), keccak256(toBytes('MandateOrQuoteExpired()')).slice(0, 10));
 });

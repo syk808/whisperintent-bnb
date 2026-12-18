@@ -3,18 +3,23 @@ pragma solidity >=0.8.24 <0.10.0;
 
 /// @title ConfidentialAgentMandate
 /// @notice Non-custodial on-chain policy guardian & blinded audit ledger for AI agents
-///         executing cross-chain swaps via NEAR Confidential Intents on BNB Smart Chain.
+///         coordinating cross-chain swaps via NEAR Confidential Intents on BNB Smart Chain.
 ///
-///         Privacy & Safety Guarantees:
-///         1. Bounded Agent Autonomy: Owners define strict per-trade USD cap, rolling 24h
-///            daily cap, max slippage bps, allowlisted NEAR assetId hashes, mandatory minimum
-///            confidentiality tier (Basic / Advanced), and instant kill-switch (`revokeMandate`).
-///         2. Zero Strategy Leakage on BSC: Only domain-bound `blindedIntentHash` and coarse
-///            risk budget counters are stored on BSC — trade routing, solver fills, and
-///            destination recipients stay off-chain inside NEAR's private shard (`intents.far`).
-///         3. Relayer-Compatible EIP-191 Delegation: Either the delegated agent directly or any
-///            gas-paying relayer presenting a valid, low-s, replay-protected EIP-191 signature
-///            from `mandate.agent` can record and enforce policy compliance.
+///         Security & Privacy Architecture:
+///         1. Bounded Agent Policy: Owners define strict per-trade USD cap, true rolling 24h
+///            hourly-window cap (eliminating UTC-midnight 2x bursts), max slippage bps,
+///            off-chain-salted NEAR asset allowlist hashes, mandatory minimum confidentiality
+///            tier (Basic / Advanced), and instant kill-switch (`revokeMandate`) that locks
+///            the agent out of both new commits and settlement confirmations.
+///         2. Minimal On-Chain Storage: Contract storage and events retain only salted allowlist
+///            hashes, domain-bound `blindedIntentHash`, `blindedSettlementHash`, tier flags, and
+///            rolling 24h hourly budget counters — never plaintext token pairs, destination
+///            recipients, or NEAR correlation IDs. Calldata carries policy-checked USD notional
+///            and slippage values for trustless EVM verification.
+///         3. Trust Boundary: Because this contract is non-custodial and does not verify NEAR
+///            Ed25519 solver quotes on-chain, production deployments pair it with a verifying
+///            co-signer / relayer that confirms the live 1Click Ed25519 quote matches the signed
+///            BSC commit parameters before funding the NEAR deposit address.
 contract ConfidentialAgentMandate {
     enum ConfidentialityTier {
         Public,
@@ -32,16 +37,11 @@ contract ConfidentialAgentMandate {
         bool requirePrivateShardBalance;
         uint64 expiresAt;
         bool revoked;
-        uint256 allowedAssetCount;
     }
 
     struct IntentReceipt {
         uint256 mandateId;
         bytes32 blindedIntentHash;
-        bytes32 originAssetHash;
-        bytes32 destinationAssetHash;
-        uint256 notionalUsdE6;
-        uint16 slippageBps;
         ConfidentialityTier tier;
         bool usesPrivateShardBalance;
         uint64 committedAt;
@@ -59,7 +59,7 @@ contract ConfidentialAgentMandate {
 
     mapping(uint256 => Mandate) public mandates;
     mapping(uint256 => mapping(bytes32 => bool)) public allowedAssetHashes;
-    mapping(uint256 => mapping(uint256 => uint256)) public dailySpentUsdE6;
+    mapping(uint256 => mapping(uint256 => uint256)) public hourlySpentUsdE6;
     mapping(uint256 => mapping(uint256 => bool)) public usedNonces;
     mapping(uint256 => IntentReceipt) public receipts;
 
@@ -75,13 +75,11 @@ contract ConfidentialAgentMandate {
         uint64 expiresAt
     );
     event MandateRevoked(uint256 indexed mandateId, address indexed owner);
-    event AssetAllowlistUpdated(uint256 indexed mandateId, bytes32 indexed assetHash, bool allowed);
+    event AssetAllowlistUpdated(uint256 indexed mandateId, bytes32 indexed saltedAssetHash, bool allowed);
     event ConfidentialIntentCommitted(
         uint256 indexed receiptId,
         uint256 indexed mandateId,
         bytes32 indexed blindedIntentHash,
-        uint256 notionalUsdE6,
-        uint16 slippageBps,
         ConfidentialityTier tier,
         bool usesPrivateShardBalance,
         address submitter
@@ -117,25 +115,26 @@ contract ConfidentialAgentMandate {
         ConfidentialityTier minConfidentiality,
         bool requirePrivateShardBalance,
         uint64 expiresAt,
-        bytes32[] calldata initialAssetHashes
+        bytes32[] calldata saltedInitialAssetHashes
     ) external returns (uint256 mandateId) {
         if (
             agent == address(0) ||
+            agent == msg.sender ||
             maxNotionalPerTradeUsdE6 == 0 ||
             dailyCapUsdE6 < maxNotionalPerTradeUsdE6 ||
             maxSlippageBps == 0 ||
             maxSlippageBps > MAX_SLIPPAGE_CAP_BPS ||
             expiresAt <= uint64(block.timestamp) ||
-            initialAssetHashes.length < 2 ||
-            initialAssetHashes.length > MAX_INITIAL_ASSETS
+            saltedInitialAssetHashes.length < 2 ||
+            saltedInitialAssetHashes.length > MAX_INITIAL_ASSETS
         ) {
             revert InvalidConfig();
         }
 
         mandateId = nextMandateId++;
         uint256 uniqueCount = 0;
-        for (uint256 i = 0; i < initialAssetHashes.length; i++) {
-            bytes32 h = initialAssetHashes[i];
+        for (uint256 i = 0; i < saltedInitialAssetHashes.length; i++) {
+            bytes32 h = saltedInitialAssetHashes[i];
             if (h == bytes32(0)) revert InvalidConfig();
             if (!allowedAssetHashes[mandateId][h]) {
                 allowedAssetHashes[mandateId][h] = true;
@@ -154,8 +153,7 @@ contract ConfidentialAgentMandate {
             minConfidentiality: minConfidentiality,
             requirePrivateShardBalance: requirePrivateShardBalance,
             expiresAt: expiresAt,
-            revoked: false,
-            allowedAssetCount: uniqueCount
+            revoked: false
         });
 
         emit MandateCreated(
@@ -171,26 +169,22 @@ contract ConfidentialAgentMandate {
         );
     }
 
-    function setAssetAllowlist(uint256 mandateId, bytes32 assetHash, bool allowed) external {
+    function setAssetAllowlist(uint256 mandateId, bytes32 saltedAssetHash, bool allowed) external {
         Mandate storage m = mandates[mandateId];
         if (m.owner == address(0)) revert MandateNotFound();
         if (msg.sender != m.owner) revert OnlyOwner();
         if (m.revoked) revert MandateAlreadyRevoked();
-        if (assetHash == bytes32(0)) revert InvalidConfig();
+        if (block.timestamp >= m.expiresAt) revert MandateOrQuoteExpired();
+        if (saltedAssetHash == bytes32(0)) revert InvalidConfig();
 
-        bool prev = allowedAssetHashes[mandateId][assetHash];
+        bool prev = allowedAssetHashes[mandateId][saltedAssetHash];
         if (prev != allowed) {
-            allowedAssetHashes[mandateId][assetHash] = allowed;
-            if (allowed) {
-                m.allowedAssetCount += 1;
-            } else {
-                m.allowedAssetCount -= 1;
-            }
-            emit AssetAllowlistUpdated(mandateId, assetHash, allowed);
+            allowedAssetHashes[mandateId][saltedAssetHash] = allowed;
+            emit AssetAllowlistUpdated(mandateId, saltedAssetHash, allowed);
         }
     }
 
-    /// @notice Owner kill-switch: immediately freezes all future agent intent commits.
+    /// @notice Owner kill-switch: immediately blocks the agent from both new commits and settlement confirmations.
     function revokeMandate(uint256 mandateId) external {
         Mandate storage m = mandates[mandateId];
         if (m.owner == address(0)) revert MandateNotFound();
@@ -203,8 +197,8 @@ contract ConfidentialAgentMandate {
     function computeCommitDigest(
         uint256 mandateId,
         bytes32 blindedIntentHash,
-        bytes32 originAssetHash,
-        bytes32 destinationAssetHash,
+        bytes32 saltedOriginAssetHash,
+        bytes32 saltedDestinationAssetHash,
         uint256 notionalUsdE6,
         uint16 slippageBps,
         ConfidentialityTier tier,
@@ -215,13 +209,13 @@ contract ConfidentialAgentMandate {
         return
             keccak256(
                 abi.encode(
-                    "WhisperIntent:Commit:v1",
+                    "WhisperIntent:Commit:v2",
                     block.chainid,
                     address(this),
                     mandateId,
                     blindedIntentHash,
-                    originAssetHash,
-                    destinationAssetHash,
+                    saltedOriginAssetHash,
+                    saltedDestinationAssetHash,
                     notionalUsdE6,
                     slippageBps,
                     uint8(tier),
@@ -232,14 +226,23 @@ contract ConfidentialAgentMandate {
             );
     }
 
+    /// @notice Returns total USD (1e6) spent across the trailing 24 hourly buckets (true rolling 24h cap).
+    function rolling24hSpentUsdE6(uint256 mandateId) public view returns (uint256 total) {
+        uint256 curHour = block.timestamp / 1 hours;
+        uint256 startHour = curHour >= 23 ? curHour - 23 : 0;
+        for (uint256 h = startHour; h <= curHour; h++) {
+            total += hourlySpentUsdE6[mandateId][h];
+        }
+    }
+
     /// @notice Commits a policy-checked blinded NEAR Confidential Intent receipt on BSC.
     ///         Callable directly by `mandate.agent` (empty sig allowed) or by any third-party
     ///         relayer supplying a valid EIP-191 personal_sign signature from `mandate.agent`.
     function commitConfidentialIntent(
         uint256 mandateId,
         bytes32 blindedIntentHash,
-        bytes32 originAssetHash,
-        bytes32 destinationAssetHash,
+        bytes32 saltedOriginAssetHash,
+        bytes32 saltedDestinationAssetHash,
         uint256 notionalUsdE6,
         uint16 slippageBps,
         ConfidentialityTier tier,
@@ -262,9 +265,9 @@ contract ConfidentialAgentMandate {
             revert PrivateShardRequired();
         }
         if (
-            originAssetHash == destinationAssetHash ||
-            !allowedAssetHashes[mandateId][originAssetHash] ||
-            !allowedAssetHashes[mandateId][destinationAssetHash]
+            saltedOriginAssetHash == saltedDestinationAssetHash ||
+            !allowedAssetHashes[mandateId][saltedOriginAssetHash] ||
+            !allowedAssetHashes[mandateId][saltedDestinationAssetHash]
         ) {
             revert AssetNotAllowlisted();
         }
@@ -278,9 +281,8 @@ contract ConfidentialAgentMandate {
             revert NonceAlreadyUsed();
         }
 
-        uint256 dayBucket = block.timestamp / 1 days;
-        uint256 newSpent = dailySpentUsdE6[mandateId][dayBucket] + notionalUsdE6;
-        if (newSpent > m.dailyCapUsdE6) {
+        uint256 rollingSpent = rolling24hSpentUsdE6(mandateId);
+        if (rollingSpent + notionalUsdE6 > m.dailyCapUsdE6) {
             revert DailyCapExceeded();
         }
 
@@ -288,8 +290,8 @@ contract ConfidentialAgentMandate {
             bytes32 digest = computeCommitDigest(
                 mandateId,
                 blindedIntentHash,
-                originAssetHash,
-                destinationAssetHash,
+                saltedOriginAssetHash,
+                saltedDestinationAssetHash,
                 notionalUsdE6,
                 slippageBps,
                 tier,
@@ -303,16 +305,13 @@ contract ConfidentialAgentMandate {
         }
 
         usedNonces[mandateId][nonce] = true;
-        dailySpentUsdE6[mandateId][dayBucket] = newSpent;
+        uint256 curHour = block.timestamp / 1 hours;
+        hourlySpentUsdE6[mandateId][curHour] += notionalUsdE6;
 
         receiptId = nextReceiptId++;
         receipts[receiptId] = IntentReceipt({
             mandateId: mandateId,
             blindedIntentHash: blindedIntentHash,
-            originAssetHash: originAssetHash,
-            destinationAssetHash: destinationAssetHash,
-            notionalUsdE6: notionalUsdE6,
-            slippageBps: slippageBps,
             tier: tier,
             usesPrivateShardBalance: usesPrivateShardBalance,
             committedAt: uint64(block.timestamp),
@@ -324,14 +323,15 @@ contract ConfidentialAgentMandate {
             receiptId,
             mandateId,
             blindedIntentHash,
-            notionalUsdE6,
-            slippageBps,
             tier,
             usesPrivateShardBalance,
             msg.sender
         );
     }
 
+    /// @notice Finalizes a receipt with a salted blinded settlement commitment.
+    ///         Revoked or expired agents are strictly blocked; the mandate owner may still
+    ///         finalize legitimate in-flight receipts after triggering the kill-switch.
     function confirmIntentSettlement(uint256 receiptId, bytes32 blindedSettlementHash) external {
         IntentReceipt storage r = receipts[receiptId];
         if (r.mandateId == 0) revert ReceiptNotFound();
@@ -339,7 +339,12 @@ contract ConfidentialAgentMandate {
         if (blindedSettlementHash == bytes32(0)) revert InvalidConfig();
 
         Mandate storage m = mandates[r.mandateId];
-        if (msg.sender != m.owner && msg.sender != m.agent) revert UnauthorizedAgent();
+        if (msg.sender == m.agent) {
+            if (m.revoked) revert MandateAlreadyRevoked();
+            if (block.timestamp >= m.expiresAt) revert MandateOrQuoteExpired();
+        } else if (msg.sender != m.owner) {
+            revert UnauthorizedAgent();
+        }
 
         r.settled = true;
         r.blindedSettlementHash = blindedSettlementHash;
@@ -349,7 +354,7 @@ contract ConfidentialAgentMandate {
     function remainingDailyBudgetUsdE6(uint256 mandateId) external view returns (uint256) {
         Mandate storage m = mandates[mandateId];
         if (m.owner == address(0) || m.revoked || block.timestamp >= m.expiresAt) return 0;
-        uint256 spent = dailySpentUsdE6[mandateId][block.timestamp / 1 days];
+        uint256 spent = rolling24hSpentUsdE6(mandateId);
         return spent >= m.dailyCapUsdE6 ? 0 : (m.dailyCapUsdE6 - spent);
     }
 

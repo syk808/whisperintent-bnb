@@ -3,15 +3,21 @@
   "chainId": 97,
   "rpcUrl": "https://bsc-testnet-rpc.publicnode.com",
   "explorerBase": "https://testnet.bscscan.com",
-  "deployedAt": "2026-12-18T11:06:07.859Z",
+  "deployedAt": "2026-12-18T11:24:17.180Z",
   "contracts": {
-    "ConfidentialAgentMandate": "0xe736eb2ee1d2783ee6f849c8e5fbc5a5562a745f",
+    "ConfidentialAgentMandate": "0x9eadcb6e1d5deea4876cb2122493b5c707d39719",
     "ownerAddress": "0x9f17F1E2f7b920d54244e81947A123B80a4C23c3",
-    "agentAddress": "0xc3a92F99119986e27897AC6a31E89837bE60eFd6",
-    "relayerAddress": "0xAb53B1C5adBB34B1db3b3EbEF9529559051c2309",
-    "deployTx": "0x748297d8efe01a631af416d3ac622b18eaf2ed628bee76948515741ccede2689",
-    "createMandateTx": "0x43689960c6ba2c88b26c28ef53134b8a99cdf3eddbe3aab5612900d99b35763a",
-    "bytecodeBytes": 5111
+    "agentAddress": "0x7B6BE6a82519E8E3483720dfC5943AeC9526D94e",
+    "relayerAddress": "0x16579656D4e0b7a7253FB4307A95331f59892Eac",
+    "deployTx": "0x0732a12490a9b8a2cc4d0e37ac9ecf0485a703238682ba55e5e45a871a8bc03b",
+    "createMandateTx": "0x5ac6ef7347f33b0e62223a3cfaf90d8891c832511b0123fc424b6fa59cba3466",
+    "bytecodeBytes": 4872
+  },
+  "demoSaltedAssetHashes": {
+    "USDT": "0x3b478f47b9309489bf0e52e2f00cccae81ac6ef199bfcb445e13dff978cc8d38",
+    "USDC": "0xd03f54841bd634fcedd7ee272a2f50241f21a15d3de64b9f931df2aadb8cc8ba",
+    "BNB": "0xf2f6f4f1721e0084c287a12dcc4059d75c7c282c2c8a3232c5a63468e7186b28",
+    "ASTER": "0xce98b1808b58859a2d6a7c1dd11f8082d4ec31c7c60686f1dadf571bb95d6940"
   },
   "nearIntentsProof": {
     "oneClickBaseUrl": "https://1click.chaindefuser.com",
@@ -20,21 +26,21 @@
     "privateShardBalancesHttp200Verified": true,
     "activeBscTokensCount": 9,
     "liveQuotePair": "BSC USDT -> BSC BNB (100 USDT)",
-    "liveQuoteModeUsed": "public (dry)",
-    "liveQuoteAmountOutBnb": "0.229599589320230227",
-    "liveQuoteAmountOutUsd": "99.503870019601",
-    "liveQuoteCorrelationId": "34e7244b-88f1-4797-a490-d6dbb6c1d5bf",
+    "liveQuoteModeUsed": "public (dry quote)",
+    "liveQuoteAmountOutBnb": "0.229742745323786956",
+    "liveQuoteAmountOutUsd": "99.611859517488",
     "liveQuoteEd25519SignatureValid": true,
     "tamperedQuoteSignatureRejected": true,
-    "confidentialQuoteRequiresPartnerKeyHttp": 401
+    "unauthConfidentialQuoteHttpStatus": 401
   },
   "onChainPolicyProof": {
     "mandateId": 1,
     "perTradeCapUsd": "500.00",
     "dailyCapUsd": "2,000.00",
-    "remainingDailyBudgetUsd": "1650.10",
+    "deploySnapshotRemainingBudgetUsd": "1650.10",
     "maxSlippageBps": 100,
     "minConfidentiality": "Basic (blocks Public leaks)",
+    "rollingWindowHours": 24,
     "publicDowngradeBlocked": true,
     "publicDowngradeSelector": "0xe61bcfef",
     "overCapBlocked": true,
@@ -43,27 +49,27 @@
   "receipts": [
     {
       "receiptId": 1,
-      "label": "Agent Rebalance #1 (BSC USDT → BNB · Advanced Private Shard)",
-      "blindedIntentHash": "0x1ecbe796eb6d24a61b8896ab51be8e4c29a6b81fb2b8b4db3fc3f4c054f8bb8e",
+      "label": "Dry-Run Policy Commit #1 (Live 1Click Dry Quote · Advanced Tier)",
+      "blindedIntentHash": "0xea500e4634baacf9622e7ff4290113032a364179d4128a4c56a721ae84464dda",
       "notionalUsd": "99.90",
       "slippageBps": 75,
-      "tier": "Advanced (Private Shard)",
-      "status": "Settled On-Chain",
-      "commitTx": "0x235c56a7dbb57af58de237c1fab4c71a2a3525c2418a00365ff18960e380a622",
-      "commitGasUsed": "235798",
-      "settleTx": "0x88d0cdb3e85f39a2a1e06a5068429caa90a5eb96d11966d97870b423a7c9d712"
+      "tier": "Advanced (Policy Simulation)",
+      "status": "Dry-Run Receipt Confirmed (Salted Settle)",
+      "commitTx": "0xa7d2b0c57504aa8d6ccad5a11a5ec1e840c3722491768d188385c259953943f4",
+      "commitGasUsed": "223625",
+      "settleTx": "0xf20589c0e2f0ceb262fb370ea16086fd677e70cb3ffffb7d36f47d5d4253e200"
     },
     {
       "receiptId": 2,
-      "label": "Agent Hedge #2 (BSC USDC → ASTER · Basic Confidential)",
-      "blindedIntentHash": "0x85bb27a92efdabd5206335f5cc3576d5a01653ab4f2790dacd7240cf855921f6",
+      "label": "Dry-Run Policy Commit #2 (Synthetic Demo · Basic Tier)",
+      "blindedIntentHash": "0x2ae3778fe40eb903f4d330b1bcfdafe234cd9b2c8fb3b1232d57fc61953a0944",
       "notionalUsd": "250.00",
       "slippageBps": 50,
-      "tier": "Basic (Confidential)",
-      "status": "Committed (Pending Settlement)",
-      "commitTx": "0x4d48956d8944a1399cf022c3b7f7a30b4c520c3d72abe72a457429815e9cc7c2",
+      "tier": "Basic (Policy Simulation)",
+      "status": "Dry-Run Receipt Committed (Pending Settle)",
+      "commitTx": "0xa288ab2b41dd02cff7d3a0b327b143398ee0800c90487c1bc2c1152b410d9567",
       "settleTx": null
     }
   ],
-  "deployerRemainingTbnb": "0.40500268783"
+  "deployerRemainingTbnb": "0.39808733883"
 }

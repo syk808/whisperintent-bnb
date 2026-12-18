@@ -2,29 +2,31 @@
 
 **BNB Privacy Hackathon · NEAR Intents Track (`Confidential Intents` · Nomination: `Confidential Agents`, `$10,000 USD`)**
 
-WhisperIntent BNB lets DAO treasuries and DeFi/Perp managers delegate autonomous cross-chain rebalancing to AI agents over **NEAR Confidential Intents** without exposing strategy routes on public mempools or handing agents unbounded hot keys.
+WhisperIntent BNB lets DAO treasuries and DeFi/Perp desks coordinate bounded AI-agent cross-chain swaps over **NEAR Confidential Intents** with on-chain BNB Smart Chain policy enforcement (`ConfidentialAgentMandate` v2) and verifying co-signer/relayer execution controls.
 
 - **Live Interactive Studio & Verifier**: https://syk808.github.io/whisperintent-bnb/
-- **BSC Testnet `ConfidentialAgentMandate` (`5,111` B)**: [`0xe736eb2ee1d2783ee6f849c8e5fbc5a5562a745f`](https://testnet.bscscan.com/address/0xe736eb2ee1d2783ee6f849c8e5fbc5a5562a745f)
+- **BSC Testnet `ConfidentialAgentMandate` v2 (`4,872` B)**: [`0x9eadcb6e1d5deea4876cb2122493b5c707d39719`](https://testnet.bscscan.com/address/0x9eadcb6e1d5deea4876cb2122493b5c707d39719)
 - **Live NEAR 1Click API**: `https://1click.chaindefuser.com` (`@defuse-protocol/one-click-sdk-typescript@0.1.26`)
-- **Delegated AI Agent EOA**: `0xc3a92F99119986e27897AC6a31E89837bE60eFd6`
-- **Isolated Relayer EOA**: `0xAb53B1C5adBB34B1db3b3EbEF9529559051c2309`
+- **Delegated AI Agent EOA**: `0x7B6BE6a82519E8E3483720dfC5943AeC9526D94e`
+- **Isolated Relayer EOA**: `0x16579656D4e0b7a7253FB4307A95331f59892Eac`
 
 ---
 
-## Architecture (Real NEAR Confidential Intents + On-Chain BSC Policy Guard)
+## Architecture (Real NEAR Confidential Intents + On-Chain BSC Policy Guard v2)
 
 1. **Real NEAR Confidential Intents SDK & Live Protocol Flow (`src/whisperIntentEngine.ts`)**
    - Dynamically fetches the live rotating salt from `intents.near.current_salt()` via NEAR Mainnet RPC (`252812b3`) and constructs exact 32-byte `VersionedNonce` payloads (`0x56,0x28,0xf6,0xc6 | 0x00 | salt(4) | deadline_le_ns(8) | start_le_ns(8) | random(7)`).
    - Signs empty-intent ERC-191 ownership proofs (`secp256k1:<base58>` with `v` normalized `27/28 -> 0/1`) and authenticates live against `POST https://1click.chaindefuser.com/v0/auth/authenticate` (**HTTP 201**) to obtain a `User-Session` JWT and read private shard balances via `GET /v0/account/balances` (**HTTP 200**).
-   - Queries live BSC tokens via `GET /v0/tokens` (`9` active non-deprecated BSC tokens) and live quotes via `POST /v0/quote` (`dry: true`), verifying every quote's Ed25519 signature via official **`verifyQuoteSignature()`** from `@defuse-protocol/one-click-sdk-typescript@0.1.26` (plus tampered-quote negative control).
+   - Queries live BSC tokens via `GET /v0/tokens` (`9` active non-deprecated BSC tokens) and live quotes via `POST /v0/quote` (`dry: true`), verifying every quote's Ed25519 signature via official **`verifyQuoteSignature()`** from `@defuse-protocol/one-click-sdk-typescript@0.1.26` (plus tampered-quote rejection and non-JSON transport error resilience).
 
-2. **Non-Custodial BSC Policy Guardian (`contracts/ConfidentialAgentMandate.sol`)**
-   - Owners create bounded mandates (`maxNotionalPerTradeUsdE6`, rolling UTC-day `dailyCapUsdE6`, `maxSlippageBps <= 1000`, hashed allowlisted NEAR `assetId`s, `minConfidentiality` tier `Basic`/`Advanced`, optional `requirePrivateShardBalance`, expiry, and instant `revokeMandate()` kill-switch).
-   - Relayer-compatible EIP-191 delegation (`ecrecover` with low-s malleability check + replay-protected nonces) stores only domain-bound `blindedIntentHash` and coarse USD risk-budget usage on BSC — zero plaintext recipients, routes, or NEAR correlation IDs leak on-chain.
+2. **Non-Custodial BSC Policy Guardian v2 (`contracts/ConfidentialAgentMandate.sol`)**
+   - **Per-Mandate Salted Allowlist**: Asset allowlist entries are hashed off-chain with a per-mandate 32-byte salt (`keccak256(abi.encode("WhisperIntent:Asset:v1", mandateAssetSalt, nearAssetId))`) so observers cannot rainbow-table invert canonical BSC assets from on-chain storage.
+   - **True Rolling 24-Hour Cap**: Uses 24 trailing hourly buckets (`rolling24hSpentUsdE6`) instead of a fixed UTC day boundary, eliminating 2× midnight burst exploits.
+   - **Complete Revocation Kill-Switch**: `revokeMandate()` immediately blocks a compromised agent from BOTH new commits AND `confirmIntentSettlement()`, while still letting the mandate owner finalize legitimate in-flight receipts with randomly salted `blindedSettlementHash` commitments.
+   - **Minimal Storage Footprint**: `IntentReceipt` storage and events retain only `blindedIntentHash`, salted `blindedSettlementHash`, tier flags, and rolling 24h budget accounting — never plaintext token pairs, recipients, or NEAR correlation IDs (commit calldata carries policy-checked USD notional and slippage parameters for trustless EVM verification).
 
-3. **Real Unit & Solidity EVM Test Suite (`5/5 PASS`)**
-   - `test/whisperintent.test.ts` verifies byte-for-byte `VersionedNonce` encoding, ERC-191 formatting, official `verifyQuoteSignature()` forgery rejection, and 2 in-process `@ethereumjs/vm` Solidity EVM suites covering every negative control (`ConfidentialityPolicyViolation`, `AssetNotAllowlisted`, `SlippageCapExceeded`, `UnauthorizedAgent`, `NonceAlreadyUsed`, `DailyCapExceeded`, `PrivateShardRequired`, `MandateAlreadyRevoked`).
+3. **Real Unit & Solidity EVM Test Suite (`8/8 PASS`)**
+   - `test/whisperintent.test.ts` verifies byte-for-byte `VersionedNonce` encoding, ERC-191 formatting, official `verifyQuoteSignature()` forgery rejection, non-JSON 502/429 quote parsing resilience, and 4 in-process `@ethereumjs/vm` Solidity EVM suites covering salted allowlists, `setAssetAllowlist`, high-s malleability rejection, true rolling 24h midnight rollover, post-revoke agent settlement lock, expiry enforcement, owner self-delegation rejection, and every custom error revert.
 
 ---
 
@@ -33,20 +35,21 @@ WhisperIntent BNB lets DAO treasuries and DeFi/Perp managers delegate autonomous
 | Milestone | On-Chain / Live Protocol Evidence | BscScan / Status |
 |---|---|---|
 | **NEAR `intents.near` Auth & Private Balances** | Live `salt=252812b3` · `POST /v0/auth/authenticate` **HTTP 201** · `GET /v0/account/balances` **HTTP 200** | Verified live on `1click.chaindefuser.com` |
-| **1Click Ed25519 Quote + Tamper Guard** | `100 USDT → 0.229599589 BNB ($99.50)` · `Ed25519=VALID` · mutated `amountOut` rejected | Verified live (`@defuse-protocol/one-click-sdk-typescript@0.1.26`) |
-| **`ConfidentialAgentMandate` (`5,111` B)** | `0xe736eb2ee1d2783ee6f849c8e5fbc5a5562a745f` | [Deploy Tx](https://testnet.bscscan.com/tx/0x748297d8efe01a631af416d3ac622b18eaf2ed628bee76948515741ccede2689) |
-| **Mandate #1 Created (`$500/tx · $2K/day`)** | Min tier `Basic`, 4 allowlisted BSC asset hashes, `maxSlippage=100 bps` | [Create Tx](https://testnet.bscscan.com/tx/0x43689960c6ba2c88b26c28ef53134b8a99cdf3eddbe3aab5612900d99b35763a) |
+| **1Click Ed25519 Quote + Tamper + 401 Gate** | `100 USDT → 0.229742745 BNB ($99.61)` · `Ed25519=VALID` · tamper rejected · unauth `advanced` **HTTP 401** | Verified live (`@defuse-protocol/one-click-sdk-typescript@0.1.26`) |
+| **`ConfidentialAgentMandate` v2 (`4,872` B)** | `0x9eadcb6e1d5deea4876cb2122493b5c707d39719` | [Deploy Tx](https://testnet.bscscan.com/tx/0x0732a12490a9b8a2cc4d0e37ac9ecf0485a703238682ba55e5e45a871a8bc03b) |
+| **Mandate #1 Created (`$500/tx · $2K/24h`)** | Min tier `Basic`, 4 per-mandate salted BSC asset hashes, `maxSlippage=100 bps` | [Create Tx](https://testnet.bscscan.com/tx/0x5ac6ef7347f33b0e62223a3cfaf90d8891c832511b0123fc424b6fa59cba3466) |
 | **On-Chain Negative Controls** | Public Downgrade → `0xe61bcfef` · Over-Cap (`$900 > $500`) → `0x2ee644d8` | 2/2 Reverted on BSC 97 |
-| **Relayed Commit #1 (`$99.90` · Settled)** | Blinded hash `0x1ecbe7…bb8e` (`235,798` gas) | [Commit](https://testnet.bscscan.com/tx/0x235c56a7dbb57af58de237c1fab4c71a2a3525c2418a00365ff18960e380a622) · [Settle](https://testnet.bscscan.com/tx/0x88d0cdb3e85f39a2a1e06a5068429caa90a5eb96d11966d97870b423a7c9d712) |
-| **Relayed Commit #2 (`$250.00` · Pending)** | Blinded hash `0x85bb27…21f6` (live remaining budget `$1,650.10`) | [Commit](https://testnet.bscscan.com/tx/0x4d48956d8944a1399cf022c3b7f7a30b4c520c3d72abe72a457429815e9cc7c2) |
+| **Dry-Run Policy Commit #1 (`$99.90` · Confirmed)** | Live 1Click dry quote notional · salted settle hash (`223,625` gas) | [Commit](https://testnet.bscscan.com/tx/0xa7d2b0c57504aa8d6ccad5a11a5ec1e840c3722491768d188385c259953943f4) · [Settle](https://testnet.bscscan.com/tx/0xf20589c0e2f0ceb262fb370ea16086fd677e70cb3ffffb7d36f47d5d4253e200) |
+| **Dry-Run Policy Commit #2 (`$250.00` · Pending)** | Synthetic policy demo (deploy-time rolling 24h budget snapshot: `$1,650.10`) | [Commit](https://testnet.bscscan.com/tx/0xa288ab2b41dd02cff7d3a0b327b143398ee0800c90487c1bc2c1152b410d9567) |
 
 ---
 
-## Honest Privacy & Partner API Scope Disclosure (NEAR Intents ToS §7.1)
+## Honest Privacy, Co-Signer Trust Boundary & Partner API Disclosure (NEAR ToS §7.1)
 
-- **Confidentiality Boundaries**: Under NEAR Confidential Intents, swap matching and solver execution settle privately on NEAR's private shard (`intents.far`). In foreign-to-foreign mode (`ORIGIN_CHAIN → DESTINATION_CHAIN` with `confidentiality: basic|advanced`), origin-chain deposits and destination-chain payouts remain public transactions that an observer could correlate by timing and amount. Full balance-to-balance confidentiality requires keeping funds inside `CONFIDENTIAL_INTENTS` private shard accounts authorized via signed intents.
-- **API Auth Transparency**: Live `intents.near.current_salt()`, `POST /v0/auth/authenticate` (`HTTP 201`), `GET /v0/account/balances` (`HTTP 200`), `GET /v0/tokens`, and `public` dry-run quotes work permissionlessly at `$0` cost. Requesting `confidentiality: basic|advanced` quotes on `1click.chaindefuser.com/v0/quote` requires a NEAR Partner `X-API-Key` (`HTTP 401` without key, verified live); the interactive Studio supports entering a Partner `X-API-Key` in browser memory (never persisted) to execute live `basic`/`advanced` shard quotes directly.
-- **Testnet Relayer Gas Disclosure**: In `scripts/deployAndProve.ts`, the ephemeral BSC Testnet deployer funded the separate Relayer EOA (`0xAb53…2309`) to verify contract-side EIP-191 relayer delegation (`msg.sender != agent`); production deployments use an independently funded relayer.
+- **Co-Signer / Non-Custodial Trust Boundary**: `ConfidentialAgentMandate` is a non-custodial on-chain policy registry and does not verify NEAR Ed25519 solver quotes inside the EVM. In production, preventing a compromised agent from misreporting off-chain trade parameters requires pairing this contract with a verifying co-signer / custody vault / relayer that confirms the live Ed25519-signed 1Click quote matches the committed BSC policy parameters before releasing funds to the NEAR deposit address.
+- **On-Chain Storage vs Calldata**: Contract storage and events store only per-mandate salted allowlist hashes, opaque `blindedIntentHash`, randomly salted `blindedSettlementHash`, tier flags, and rolling 24h hourly spend totals. Commit calldata still carries policy-checked USD notional and slippage parameters so the EVM enforces caps trustlessly.
+- **NEAR Confidential Intents ToS §7.1 Boundaries**: Swap matching and solver fills settle privately on NEAR's private shard (`intents.far`). In foreign-to-foreign mode (`ORIGIN_CHAIN → DESTINATION_CHAIN` with `confidentiality: basic|advanced`), origin deposits and destination payouts remain public chain transactions that observers could correlate by timing and value. Full end-to-end balance shielding requires keeping balances inside `CONFIDENTIAL_INTENTS` private shard accounts.
+- **Zero-Cost Dry-Run & API Auth Transparency**: Live `intents.near.current_salt()`, `POST /v0/auth/authenticate` (`HTTP 201`), `GET /v0/account/balances` (`HTTP 200`), `GET /v0/tokens`, and `public` dry quotes work permissionlessly at `$0` cost. Requesting `confidentiality: basic|advanced` quotes on `1click.chaindefuser.com/v0/quote` requires a NEAR Partner `X-API-Key` (`HTTP 401` without key, verified live); the Studio supports entering a Partner `X-API-Key` in browser memory only (`autoComplete="off"`, never persisted). All BSC Testnet receipts above are explicitly labeled dry-run policy demonstrations (zero real mainnet funds moved).
 
 ---
 

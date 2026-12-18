@@ -18,10 +18,11 @@ import {
   authenticateNearConfidentialSession,
   BSC_CANONICAL_ASSETS,
   computeBlindedIntentHash,
+  computeBlindedSettlementHash,
   computeCommitDigest,
   fetchConfidentialBalances,
   fetchLiveBscTokens,
-  hashNearAssetId,
+  hashSaltedNearAssetId,
   ONE_CLICK_BASE_URL,
   randomBytes32,
   requestVerifiedDryQuote,
@@ -81,7 +82,7 @@ async function main() {
     `   NEAR Auth HTTP 201 OK! salt=${session.saltHex} | Private Shard Balances HTTP 200 (count=${balances.balances.length}) | Active BSC Tokens=${bscTokens.length}`,
   );
 
-  // 2. Request live signed 1Click dry quote (BSC USDT -> BSC BNB) and verify official Ed25519 signature + tampered negative control!
+  // 2. Request live signed 1Click dry quote (BSC USDT -> BSC BNB) and verify official Ed25519 signature + tampered negative control
   const partnerKey = process.env.NEAR_PARTNER_API_KEY?.trim();
   const quoteRes = await requestVerifiedDryQuote({
     originAsset: BSC_CANONICAL_ASSETS.USDT,
@@ -97,34 +98,30 @@ async function main() {
   if (!quoteRes.ok || !quoteRes.quoteResponse || !quoteRes.signatureValid) {
     throw new Error(`Live 1Click quote verification failed: ${quoteRes.errorMessage}`);
   }
-  // Tampered negative control on the live 1Click Ed25519 quote!
   const tamperedQuote = structuredClone(quoteRes.quoteResponse);
   tamperedQuote.quote.amountOut = '999999999999999999999';
   const tamperedRejected = !verifyOneClickQuoteSignature(tamperedQuote);
   if (!tamperedRejected) throw new Error('CRITICAL: Tampered quote signature was not rejected!');
 
-  // Also prove live fail-closed 401 when confidentiality="advanced" is requested without Partner API Key
-  let confidentialGateStatus = 0;
-  if (!partnerKey) {
-    const gateProbe = await requestVerifiedDryQuote({
-      originAsset: BSC_CANONICAL_ASSETS.USDT,
-      destinationAsset: BSC_CANONICAL_ASSETS.BNB,
-      amount: '100000000000000000000',
-      slippageToleranceBps: 75,
-      refundTo: agentAccount.address,
-      recipient: agentAccount.address,
-      confidentiality: 'advanced',
-    });
-    confidentialGateStatus = gateProbe.status;
-  }
+  // Unconditionally verify unauthenticated confidentiality="advanced" returns HTTP 401
+  const gateProbe = await requestVerifiedDryQuote({
+    originAsset: BSC_CANONICAL_ASSETS.USDT,
+    destinationAsset: BSC_CANONICAL_ASSETS.BNB,
+    amount: '100000000000000000000',
+    slippageToleranceBps: 75,
+    refundTo: agentAccount.address,
+    recipient: agentAccount.address,
+    confidentiality: 'advanced',
+  });
+  const confidentialGateStatus = gateProbe.status;
 
   console.log(
-    `   Live 1Click Quote Verified (Ed25519=${quoteRes.signatureValid}, TamperBlocked=${tamperedRejected}): 100 USDT -> ${quoteRes.quoteResponse.quote.amountOutFormatted} BNB ($${quoteRes.quoteResponse.quote.amountOutUsd})`,
+    `   Live 1Click Quote Verified (Ed25519=${quoteRes.signatureValid}, TamperBlocked=${tamperedRejected}, UnauthConfGate=${confidentialGateStatus}): 100 USDT -> ${quoteRes.quoteResponse.quote.amountOutFormatted} BNB ($${quoteRes.quoteResponse.quote.amountOutUsd})`,
   );
 
-  // 3. Deploy ConfidentialAgentMandate on BSC Testnet (97)
+  // 3. Deploy ConfidentialAgentMandate v2 on BSC Testnet (97)
   const guardArt = loadArtifact('ConfidentialAgentMandate');
-  console.log('2. Deploying ConfidentialAgentMandate on BSC Testnet (97)...');
+  console.log('2. Deploying ConfidentialAgentMandate v2 on BSC Testnet (97)...');
   const deployTx = await ownerClient.deployContract({
     abi: guardArt.abi,
     bytecode: guardArt.bytecode as Hex,
@@ -132,23 +129,24 @@ async function main() {
   });
   const deployRc = await publicClient.waitForTransactionReceipt({ hash: deployTx });
   const guardAddress = deployRc.contractAddress as Address;
-  console.log(`   ConfidentialAgentMandate: ${guardAddress} (${guardArt.deployedBytecodeBytes} B)`);
+  console.log(`   ConfidentialAgentMandate v2: ${guardAddress} (${guardArt.deployedBytecodeBytes} B)`);
 
-  // Fund separate Relayer EOA to prove relayer-isolated EIP-191 submission
+  // Fund isolated Relayer EOA
   const fundRelayerTx = await ownerClient.sendTransaction({
     to: relayerAccount.address,
-    value: parseEther('0.002'),
+    value: parseEther('0.0025'),
     gasPrice: GAS_PRICE,
   });
   await publicClient.waitForTransactionReceipt({ hash: fundRelayerTx });
 
-  // 4. Create Agent Mandate #1 (allowlist BSC USDT, USDC, BNB, ASTER; $500/trade, $2000/day, max 100 bps, minTier=Basic)
-  const allowHashes = [
-    hashNearAssetId(BSC_CANONICAL_ASSETS.USDT),
-    hashNearAssetId(BSC_CANONICAL_ASSETS.USDC),
-    hashNearAssetId(BSC_CANONICAL_ASSETS.BNB),
-    hashNearAssetId(BSC_CANONICAL_ASSETS.ASTER),
-  ];
+  // 4. Create Mandate #1 with per-mandate salted asset hashes (never unsalted keccak256!)
+  const mandateAssetSalt = randomBytes32();
+  const saltedAssets = {
+    USDT: hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDT, mandateAssetSalt),
+    USDC: hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.USDC, mandateAssetSalt),
+    BNB: hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.BNB, mandateAssetSalt),
+    ASTER: hashSaltedNearAssetId(BSC_CANONICAL_ASSETS.ASTER, mandateAssetSalt),
+  };
   const latestBlk = await publicClient.getBlock();
   const mandateExpiresAt = latestBlk.timestamp + 30n * 86_400n;
 
@@ -159,20 +157,18 @@ async function main() {
     args: [
       agentAccount.address,
       500_000_000n, // $500 / trade
-      2_000_000_000n, // $2,000 / day
-      100, // max 1% slippage
-      1, // minConfidentiality = Basic (blocks Public leaks!)
+      2_000_000_000n, // $2,000 rolling 24h cap
+      100, // max 100 bps slippage
+      1, // minConfidentiality = Basic (blocks Public leaks)
       false,
       mandateExpiresAt,
-      allowHashes,
+      [saltedAssets.USDT, saltedAssets.USDC, saltedAssets.BNB, saltedAssets.ASTER],
     ],
     gasPrice: GAS_PRICE,
   });
   await publicClient.waitForTransactionReceipt({ hash: createMandateTx });
-  console.log(`   Mandate #1 created: ${createMandateTx}`);
+  console.log(`   Mandate #1 created (salted allowlist): ${createMandateTx}`);
 
-  const usdtHash = hashNearAssetId(BSC_CANONICAL_ASSETS.USDT);
-  const bnbHash = hashNearAssetId(BSC_CANONICAL_ASSETS.BNB);
   const blindedHash1 = computeBlindedIntentHash({
     chainId: 97n,
     guard: guardAddress,
@@ -192,7 +188,7 @@ async function main() {
       address: guardAddress,
       abi: guardArt.abi,
       functionName: 'commitConfidentialIntent',
-      args: [1n, blindedHash1, usdtHash, bnbHash, notionalUsdE6, 75, 0, false, 1n, quoteExpiresAt, '0x'],
+      args: [1n, blindedHash1, saltedAssets.USDT, saltedAssets.BNB, notionalUsdE6, 75, 0, false, 1n, quoteExpiresAt, '0x'],
       account: agentAccount.address,
     });
   } catch (err) {
@@ -211,7 +207,7 @@ async function main() {
       address: guardAddress,
       abi: guardArt.abi,
       functionName: 'commitConfidentialIntent',
-      args: [1n, blindedHash1, usdtHash, bnbHash, 900_000_000n, 75, 2, true, 1n, quoteExpiresAt, '0x'],
+      args: [1n, blindedHash1, saltedAssets.USDT, saltedAssets.BNB, 900_000_000n, 75, 2, true, 1n, quoteExpiresAt, '0x'],
       account: agentAccount.address,
     });
   } catch (err) {
@@ -223,14 +219,14 @@ async function main() {
   if (!overCapBlocked) throw new Error('CRITICAL: Per-trade cap breach was not blocked!');
   console.log(`   Negative Controls PASS: PublicDowngrade=${confSel}, OverCap=${capSel}`);
 
-  // 7. Relayer submits Agent EIP-191 signed Confidential Intent Receipt #1 (Tier=Advanced, Private Shard)
+  // 7. Relayer submits Agent EIP-191 signed Dry-Run Policy Receipt #1 (using live Ed25519 dry quote notional)
   const digest1 = computeCommitDigest({
     chainId: 97n,
     guard: guardAddress,
     mandateId: 1n,
     blindedIntentHash: blindedHash1,
-    originAssetHash: usdtHash,
-    destinationAssetHash: bnbHash,
+    saltedOriginAssetHash: saltedAssets.USDT,
+    saltedDestinationAssetHash: saltedAssets.BNB,
     notionalUsdE6,
     slippageBps: 75,
     tier: 2,
@@ -243,14 +239,20 @@ async function main() {
     address: guardAddress,
     abi: guardArt.abi,
     functionName: 'commitConfidentialIntent',
-    args: [1n, blindedHash1, usdtHash, bnbHash, notionalUsdE6, 75, 2, true, 1n, quoteExpiresAt, sig1],
+    args: [1n, blindedHash1, saltedAssets.USDT, saltedAssets.BNB, notionalUsdE6, 75, 2, true, 1n, quoteExpiresAt, sig1],
     gasPrice: GAS_PRICE,
   });
   const commitRc1 = await publicClient.waitForTransactionReceipt({ hash: commitTx1 });
-  console.log(`   Relayed Confidential Intent #1 committed: ${commitTx1} (gas=${commitRc1.gasUsed})`);
+  console.log(`   Relayed Dry-Run Policy Receipt #1 committed: ${commitTx1} (gas=${commitRc1.gasUsed})`);
 
-  // 8. Owner confirms settlement of Receipt #1 with blinded settlement hash
-  const settleHash1 = keccak256(toBytes(`settled:${quoteRes.quoteResponse.correlationId}`));
+  // 8. Owner confirms dry-run settlement receipt #1 with a RANDOMLY SALTED blindedSettlementHash
+  const settleHash1 = computeBlindedSettlementHash({
+    chainId: 97n,
+    guard: guardAddress,
+    receiptId: 1n,
+    correlationId: quoteRes.quoteResponse.correlationId,
+    salt: randomBytes32(),
+  });
   const settleTx1 = await ownerClient.writeContract({
     address: guardAddress,
     abi: guardArt.abi,
@@ -260,24 +262,22 @@ async function main() {
   });
   await publicClient.waitForTransactionReceipt({ hash: settleTx1 });
 
-  // 9. Also submit Receipt #2 (pending settlement on-chain for live inspection!)
+  // 9. Relayer submits Dry-Run Policy Receipt #2 (pending settlement on-chain for live inspection)
   const blindedHash2 = computeBlindedIntentHash({
     chainId: 97n,
     guard: guardAddress,
-    correlationId: 'whisper-hedge-2',
+    correlationId: `dry-policy-demo-2-${Date.now()}`,
     originAsset: BSC_CANONICAL_ASSETS.USDC,
     destinationAsset: BSC_CANONICAL_ASSETS.ASTER,
     salt: randomBytes32(),
   });
-  const usdcHash = hashNearAssetId(BSC_CANONICAL_ASSETS.USDC);
-  const asterHash = hashNearAssetId(BSC_CANONICAL_ASSETS.ASTER);
   const digest2 = computeCommitDigest({
     chainId: 97n,
     guard: guardAddress,
     mandateId: 1n,
     blindedIntentHash: blindedHash2,
-    originAssetHash: usdcHash,
-    destinationAssetHash: asterHash,
+    saltedOriginAssetHash: saltedAssets.USDC,
+    saltedDestinationAssetHash: saltedAssets.ASTER,
     notionalUsdE6: 250_000_000n,
     slippageBps: 50,
     tier: 1,
@@ -290,7 +290,7 @@ async function main() {
     address: guardAddress,
     abi: guardArt.abi,
     functionName: 'commitConfidentialIntent',
-    args: [1n, blindedHash2, usdcHash, asterHash, 250_000_000n, 50, 1, false, 2n, quoteExpiresAt, sig2],
+    args: [1n, blindedHash2, saltedAssets.USDC, saltedAssets.ASTER, 250_000_000n, 50, 1, false, 2n, quoteExpiresAt, sig2],
     gasPrice: GAS_PRICE,
   });
   await publicClient.waitForTransactionReceipt({ hash: commitTx2 });
@@ -318,6 +318,7 @@ async function main() {
       createMandateTx,
       bytecodeBytes: guardArt.deployedBytecodeBytes,
     },
+    demoSaltedAssetHashes: saltedAssets,
     nearIntentsProof: {
       oneClickBaseUrl: ONE_CLICK_BASE_URL,
       liveIntentsSaltHex: session.saltHex,
@@ -325,21 +326,21 @@ async function main() {
       privateShardBalancesHttp200Verified: true,
       activeBscTokensCount: bscTokens.length,
       liveQuotePair: 'BSC USDT -> BSC BNB (100 USDT)',
-      liveQuoteModeUsed: partnerKey ? 'advanced' : 'public (dry)',
+      liveQuoteModeUsed: partnerKey ? 'advanced (partner)' : 'public (dry quote)',
       liveQuoteAmountOutBnb: quoteRes.quoteResponse.quote.amountOutFormatted,
       liveQuoteAmountOutUsd: quoteRes.quoteResponse.quote.amountOutUsd,
-      liveQuoteCorrelationId: quoteRes.quoteResponse.correlationId,
       liveQuoteEd25519SignatureValid: quoteRes.signatureValid,
       tamperedQuoteSignatureRejected: tamperedRejected,
-      confidentialQuoteRequiresPartnerKeyHttp: confidentialGateStatus || 201,
+      unauthConfidentialQuoteHttpStatus: confidentialGateStatus,
     },
     onChainPolicyProof: {
       mandateId: 1,
       perTradeCapUsd: '500.00',
       dailyCapUsd: '2,000.00',
-      remainingDailyBudgetUsd: (Number(remainingBudget) / 1_000_000).toFixed(2),
+      deploySnapshotRemainingBudgetUsd: (Number(remainingBudget) / 1_000_000).toFixed(2),
       maxSlippageBps: 100,
       minConfidentiality: 'Basic (blocks Public leaks)',
+      rollingWindowHours: 24,
       publicDowngradeBlocked,
       publicDowngradeSelector: confSel,
       overCapBlocked,
@@ -348,24 +349,24 @@ async function main() {
     receipts: [
       {
         receiptId: 1,
-        label: 'Agent Rebalance #1 (BSC USDT → BNB · Advanced Private Shard)',
+        label: 'Dry-Run Policy Commit #1 (Live 1Click Dry Quote · Advanced Tier)',
         blindedIntentHash: blindedHash1,
         notionalUsd: (Number(notionalUsdE6) / 1_000_000).toFixed(2),
         slippageBps: 75,
-        tier: 'Advanced (Private Shard)',
-        status: 'Settled On-Chain',
+        tier: 'Advanced (Policy Simulation)',
+        status: 'Dry-Run Receipt Confirmed (Salted Settle)',
         commitTx: commitTx1,
         commitGasUsed: commitRc1.gasUsed.toString(),
         settleTx: settleTx1,
       },
       {
         receiptId: 2,
-        label: 'Agent Hedge #2 (BSC USDC → ASTER · Basic Confidential)',
+        label: 'Dry-Run Policy Commit #2 (Synthetic Demo · Basic Tier)',
         blindedIntentHash: blindedHash2,
         notionalUsd: '250.00',
         slippageBps: 50,
-        tier: 'Basic (Confidential)',
-        status: 'Committed (Pending Settlement)',
+        tier: 'Basic (Policy Simulation)',
+        status: 'Dry-Run Receipt Committed (Pending Settle)',
         commitTx: commitTx2,
         settleTx: null,
       },
@@ -376,7 +377,7 @@ async function main() {
   const outPath = path.join(ROOT, 'web', 'public', 'whisper-manifest.json');
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2));
-  console.log(`\nSaved live WhisperIntent manifest to ${outPath} | Remaining tBNB: ${formatEther(balAfter)}`);
+  console.log(`\nSaved live WhisperIntent v2 manifest to ${outPath} | Remaining tBNB: ${formatEther(balAfter)}`);
 }
 
 main().catch((err) => {
